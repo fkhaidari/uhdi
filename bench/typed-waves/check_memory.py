@@ -23,7 +23,7 @@ raw = {
 times = sorted({t for seq in raw.values() for t, _ in seq})
 errors = []
 for name, width in expected.items():
-  source = prefix + 'child.storage_ext.' + name
+  source = prefix + 'child.storage.' + name
   physical = prefix + 'child_storage_ext.' + name
   if source not in ours:
     errors.append('missing source port ' + source)
@@ -38,9 +38,9 @@ for name, width in expected.items():
   if a != b:
     errors.append('waveform differs ' + source)
 actual_ports = {
-    k.removeprefix(prefix + 'child.storage_ext.')
+    k.removeprefix(prefix + 'child.storage.')
     for k in ours
-    if k.startswith(prefix + 'child.storage_ext.')
+    if k.startswith(prefix + 'child.storage.RW0_')
 }
 if actual_ports != expected.keys():
   errors.append('memory interface mismatch ' + repr(sorted(actual_ports)))

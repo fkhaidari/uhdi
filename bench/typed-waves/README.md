@@ -4,9 +4,11 @@ Compile Chisel with debug intrinsics, emit UHDI with CIRCT, convert it to HGLDD,
 and load the result in Tywaves. Memory ports are supported; memory contents are
 outside this check.
 
-This series does not reunite source scopes split across modules by outlining.
-Ordinary layer lowering is supported, but those split scopes may appear as
-separate fragments in the debug hierarchy.
+An outlined module can attach its declarations to the parent's scope through
+`dbg.current_scope`. Physical signal bindings still reach through the emitted
+Verilog instance. In Tywaves compatibility mode, a surviving hardware child
+of an inlined module is displayed at its native path (for example
+`inner_leaf`). Use `--hierarchy source` to display `inner.leaf`.
 
 ## Tools
 
@@ -19,16 +21,10 @@ also needs Verilator and a `tydump` binary built from `bench/tyview/tydump`
 against the listed tywaves-rs revision. The expression check needs Icarus Verilog.
 Set library search paths for your build if its shared libraries are not installed.
 
-Until the viewer commits are published, build the helper with a local override:
-
-```sh
-cargo build --manifest-path bench/tyview/tydump/Cargo.toml \
-  --config 'patch."https://github.com/rameloni/tywaves-rs".tywaves-rs.path="/path/to/tywaves-rs"'
-```
-
-This override updates the helper lockfile for the local checkout. Keep that
-local change out of published dependency pins. The helper writes scope types
-as well as variable metadata, which the hierarchy check requires.
+The viewer pins the UHDI reader as its `tywaves-rs` submodule. Initialize the
+submodules, then build it with `cargo build --locked`. The two independent
+readers used for comparison are built as described in the
+[native parity check](../tyview/README.md).
 
 ## Your design
 
@@ -69,15 +65,13 @@ path; they are not used to locate simulation signals.
 
 `LayerHierarchy` checks 27 variables, source scope types, register values
 against an independent state model, dedup, inlining and extracted layer binding.
-`MemoryHierarchy` checks 18 variables, all six read/write memory ports and
+`MemoryHierarchy` checks the source variables, all six read/write memory ports and
 packed Bundle values against the raw simulation trace. It does not validate
 memory contents or undefined read behavior.
 The expression check compares 15 expressions with Icarus, including 256-bit,
 signed and four-state cases.
 
-These checks do not use original Tywaves as an oracle. Original requires
-`new ChiselStage(withDebug = true)` and firtool options
-`-O=debug -g --emit-hgldd --split-verilog`. Earlier comparisons that omitted
-these settings are not a valid baseline. Even with these settings, original
-0.1.5 skips inferred-width values while materializing debug info, and original
-tywaves-rs skips inline instance variables. Those are separate defects.
+The model checks above exercise source hierarchy and values independently of
+the native comparison. For the seven designs compared against original
+Tywaves, including dedup, memories, enums and inline scopes, run
+[`bench/tyview/run.py`](../tyview/README.md).

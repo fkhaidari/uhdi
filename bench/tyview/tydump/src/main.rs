@@ -1,5 +1,9 @@
 //! Builds the TyVcd state the way surfer-tywaves does, rewrites the VCD,
 //! and prints one line per rewritten variable in header order.
+#[cfg(all(feature = "native", feature = "uhdi"))]
+compile_error!("select one reader; use --no-default-features --features native for native Tywaves");
+#[cfg(all(feature = "native", not(feature = "uhdi")))]
+use native_tywaves as tywaves_rs;
 use std::path::Path;
 use tywaves_rs::hgldd;
 use tywaves_rs::tyvcd::builder::{BuilderError, GenericBuilder, TyVcdBuilder};

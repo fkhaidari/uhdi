@@ -412,10 +412,46 @@ def _location_types(tref: str, types: Types,
         yield from _location_types(c, types, seen)
 
 
+# CIRCT's Verilog identifier legalization also applies to names displayed
+# by the native Tywaves frontend.
+_SV_KEYWORDS = frozenset("""
+alias always always_comb always_ff always_latch and assert assign assume attribute
+automatic before begin bind bins binsof bit break buf bufif0 bufif1 byte case
+casex casez cell chandle checker class clocking cmos config const constraint
+context continue cover covergroup coverpoint cross deassign default defparam
+design disable dist do edge else end endattribute endcase endclass endclocking
+endconfig endfunction endgenerate endgroup endinterface endmodule endpackage
+endprimitive endprogram endproperty endspecify endsequence endtable endtask enum
+event expect export extends extern final first_match for force foreach forever
+fork forkjoin function generate genvar highz0 highz1 if iff ifnone ignore_bins
+illegal_bins import incdir include initial initvar inout input inside instance int
+integer interconnect interface intersect join join_any join_none large liblist
+library local localparam logic longint macromodule matches medium modport module
+nand negedge new nmos nor noshowcancelled not notif0 notif1 null or output package
+packed parameter pmos posedge primitive priority program property protected pull0
+pull1 pulldown pullup pulsestyle_onevent pulsestyle_ondetect pure rand randc
+randcase randsequence rcmos real realtime ref reg release repeat return rnmos
+rpmos rtran rtranif0 rtranif1 scalared sequence shortint shortreal showcancelled
+signed small solve specify specparam static strength string strong0 strong1 struct
+super supply0 supply1 table tagged task this throughout time timeprecision
+timeunit tran tranif0 tranif1 tri tri0 tri1 triand trior trireg type typedef union
+unique unsigned use var vectored virtual void wait wait_order wand weak0 weak1
+while wildcard wire with within wor xnor xor INIT_RANDOM INIT_RANDOM_PROLOG_
+PRINTF_COND PRINTF_COND_ STOP_COND STOP_COND_ RANDOM RANDOMIZE RANDOMIZE_DELAY
+RANDOMIZE_GARBAGE_ASSIGN RANDOMIZE_INVALID_ASSIGN RANDOMIZE_REG_INIT
+RANDOMIZE_MEM_INIT SYNTHESIS PRINTF_COND VCS ENABLE_INITIAL_REG_
+""".split())
+
+
 class _Doc(Doc):
-    def __init__(self, doc: Dict[str, Any]):
+    def __init__(self, doc: Dict[str, Any], native_hierarchy: bool = False):
         super().__init__(doc)
+        self.native_hierarchy = native_hierarchy
         self.info = _FileInfo()
+        self.memory_modules = {
+            module for module, data in self.source.items()
+            if any(var.get("storage") == "mem" for var in (data.get("vars") or {}).values())
+        }
         self.scoped_by_target: Dict[str, List[Dict[str, Any]]] = {}
         self.doc_bindings: List[Dict[str, Any]] = doc.get("bindings", [])
         self._infos: Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]] = None
@@ -604,6 +640,8 @@ def _port_var(d: _Doc, name: str, var: Dict[str, Any], binding: Dict[str, Any],
     raw = (binding.get("vars") or {}).get(name)
     value = _top_value(raw, tref, d.types)
     var_name = var.get("name") or name
+    if d.native_hierarchy and var_name in _SV_KEYWORDS:
+        var_name += "_0"
     out: Dict[str, Any] = {"var_name": var_name}
     out.update(_type_description(tref, d.types))
     if value:
@@ -614,7 +652,8 @@ def _port_var(d: _Doc, name: str, var: Dict[str, Any], binding: Dict[str, Any],
     vloc = (signals.get(raw) or {}).get("loc") if isinstance(raw, str) else None
     if loc := d.hdl_loc(vloc, hdl_path):
         out["hdl_loc"] = loc
-    if slti := _var_type_info(_binding(var), tref, d.types):
+    generated_port = d.native_hierarchy and binding["original"] in d.memory_modules and var.get("dir")
+    if not generated_port and (slti := _var_type_info(_binding(var), tref, d.types)):
         out["source_lang_type_info"] = slti
     if (eid := enum_ids.get(tref)) is not None:
         out["enum_def_ref"] = eid
@@ -636,11 +675,17 @@ def _module_class_info(d: _Doc, bindings: List[Dict[str, Any]]) -> Optional[Dict
 
 def _instance_child(d: _Doc, name: str, var: Dict[str, Any],
                     value: Dict[str, Any]) -> Dict[str, Any]:
+    if (d.native_hierarchy and d.inst_module(var) in d.memory_modules
+            and value["$inst"].endswith(name + "_ext")):
+        name = name + "_ext"
     child: Dict[str, Any] = {"name": name}
     if name != value["$inst"]:
         child["hdl_obj_name"] = value["$inst"]
     child["obj_name"] = d.inst_module(var)
     child["module_name"] = value["module"]
+    if info := (_class_info(d.inst_type(var))
+                or _class_info(d.source.get(child["obj_name"]))):
+        child["source_lang_type_info"] = info
     if loc := d.src_loc(var.get("loc")):
         child["hgl_loc"] = loc
     return child
@@ -758,7 +803,28 @@ def _module_object(d: _Doc, tname: str, bindings: List[Dict[str, Any]],
     port_vars = _ports(d, bindings, enum_ids, hdl_path)
     out["port_vars"] = port_vars
 
-    out["children"] = _source_children(d, tname, bindings, enum_ids, hdl_path)
+    children = _source_children(d, tname, bindings, enum_ids, hdl_path)
+    if d.native_hierarchy:
+        # Original Tywaves lists the physical children of an inlined scope on
+        # its enclosing hardware module. Keep source scopes in the UHDI view.
+        physical = []
+        def lift(scope):
+            kept = []
+            for child in scope.get("children", []):
+                if "module_name" in child:
+                    child["name"] = child.pop("hdl_obj_name", child["name"])
+                    physical.append(child)
+                else:
+                    lift(child)
+                    kept.append(child)
+            scope["children"] = kept
+            scope.pop("obj_name", None)
+            scope.pop("source_lang_type_info", None)
+        for child in children:
+            if "module_name" not in child:
+                lift(child)
+        children.extend(physical)
+    out["children"] = children
     return out
 
 
@@ -773,8 +839,8 @@ def _hdl_path(d: _Doc) -> Optional[str]:
     return roots[0] + ".sv" if roots else None
 
 
-def convert(doc: Dict[str, Any]) -> Dict[str, Any]:
-    d = _Doc(doc)
+def convert(doc: Dict[str, Any], *, native_hierarchy: bool = False) -> Dict[str, Any]:
+    d = _Doc(doc, native_hierarchy)
     hdl_path = _hdl_path(d)
     if hdl_path:
         d.info.add_hdl(hdl_path)

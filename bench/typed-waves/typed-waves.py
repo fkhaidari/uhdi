@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import tempfile
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'converter/src'))
@@ -11,6 +13,8 @@ parser = argparse.ArgumentParser(
 commands = parser.add_subparsers(dest='command', required=True)
 compile_parser = commands.add_parser('compile')
 compile_parser.add_argument('firrtl', type=Path)
+compile_parser.add_argument('--hierarchy', choices=('native', 'source'), default='native',
+                            help='Select Tywaves-compatible or source instance names.')
 compile_parser.add_argument('--out', type=Path, required=True)
 compile_parser.add_argument('--firtool',
                             default=os.environ.get('FIRTOOL', 'firtool'))
@@ -35,17 +39,21 @@ if args.command == 'compile':
       str(args.firrtl.resolve())
   ],
                  check=True)
-  from uhdi_common.backend import discover, get
-  discover()
-  document = get('hgldd').convert(
-      json.loads((output / 'uhdi.json').read_text()), None)
+  from uhdi2.v2.to_hgldd import convert
+  document = convert(json.loads((output / 'uhdi.json').read_text()),
+                     native_hierarchy=args.hierarchy == 'native')
   (output / 'hgldd/design.dd').write_text(json.dumps(document, indent=2) + '\n')
   print(output)
 else:
-  subprocess.run([
-      args.viewer,
-      str(args.vcd.resolve()), '--hgldd-dir',
-      str(args.directory.resolve() / 'hgldd'), '--top-module', args.top,
-      '--extra-scopes', *args.extra_scopes
-  ],
-                 check=True)
+  viewer = shutil.which(args.viewer)
+  if viewer is None:
+    parser.error(f'viewer executable not found: {args.viewer}')
+  # The viewer creates <top>.vcd in its working directory. Isolate that
+  # output so a simulation named <top>.vcd can also be the input.
+  with tempfile.TemporaryDirectory(prefix='typed-waves-') as work:
+    subprocess.run([
+        str(Path(viewer).resolve()),
+        str(args.vcd.resolve()), '--hgldd-dir',
+        str(args.directory.resolve() / 'hgldd'), '--top-module', args.top,
+        '--extra-scopes', *args.extra_scopes
+    ], cwd=work, check=True)

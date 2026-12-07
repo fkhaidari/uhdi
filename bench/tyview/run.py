@@ -6,11 +6,12 @@ rewrite the VCD, then compare the typed variables by source path.
 usage: run.py [<fixture-stem>...]   (default: FIXTURES below)
 See README.md for the toolchain and how to read the report.
 """
+from collections import defaultdict, deque
 import hashlib, json, os, pathlib, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 BENCH = HERE.parent
-sys.path[:0] = [str(BENCH / 'src')]
+sys.path[:0] = [str(BENCH / 'src'), str(BENCH.parent / 'converter/src')]
 # The Chisel that emits the handle-tree debug intrinsics. The rest of the
 # bench still runs the older `uhdi` pipeline, so the default lives here.
 CHISEL = '7.16.0+37-0422e52a-SNAPSHOT'
@@ -19,6 +20,7 @@ os.environ.setdefault('UHDI_BENCH_UHDI_PLUGIN', f'org.chipsalliance:::chisel-plu
 from uhdi_bench.compile import compile_for, get
 from uhdi_bench.runner import discover_toolchain
 from uhdi_common.backend import discover, get as backend
+from uhdi2.validate import iter_errors
 
 FIX = BENCH / 'fixtures'
 TYDUMP = pathlib.Path(os.environ.get('TYDUMP', HERE / 'tydump/target/release/tydump'))
@@ -117,20 +119,32 @@ def read_vcd(path):
     return decl, ids, changes
 
 
-def typed_view(dd_dir, vcd, top, out):
-    p = subprocess.run([str(TYDUMP), str(dd_dir), str(vcd), top, 'TOP,' + top, str(out)],
+def typed_view(dd_dir, vcd, top, out, *, native=False):
+    tool = os.environ.get('NATIVE_TYDUMP', HERE / 'tydump/target/native/release/tydump') if native else TYDUMP
+    p = subprocess.run([str(tool), str(dd_dir), str(vcd), top, 'TOP,' + top, str(out)],
                        capture_output=True, text=True)
     if p.returncode:
         raise RuntimeError(p.stderr[-2000:])
     rows = [l.split('\t') for l in pathlib.Path(f'{out}.vars.tsv').read_text().splitlines()]
     decl, ids, changes = read_vcd(pathlib.Path(f'{out}.vcd'))
-    assert len(rows) == len(ids), (len(rows), len(ids))
+    signals = defaultdict(deque)
+    for (scope, name), ident in zip(decl, ids):
+        signals[(scope, name)].append(ident)
     view = {}
-    for r, i in zip(rows, ids):
+    for r in rows:
         path, name, tname, params, kind, enum, trace = r
-        seq = changes.get(i, [])
+        key = (path, name)
+        if not signals.get(key) and native:
+            ref = re.fullmatch(r'RefTraceName\("(.*)"\)', trace)
+            if ref:
+                key = (path, ref.group(1))
+        if not signals.get(key):
+            raise ValueError(f"{path}.{name} has no corresponding typed VCD declaration")
+        seq = changes.get(signals[key].popleft(), [])
         view[f'{path}.{name}'] = dict(type=tname, params=params, kind=kind, enum=enum,
                                      trace=trace, values=seq)
+    if any(signals.values()):
+        raise ValueError("unmatched declarations in rewritten VCD")
     return view, p.stderr.strip()
 
 
@@ -147,7 +161,7 @@ def at(seq, times):
 def run(stem, tc, firtool, report):
     scala = FIX / f'{stem}.scala'
     fir = compile_for(scala, get('uhdi'))
-    tfir = compile_for(scala, get('tywaves'))
+    tfir = compile_for(scala, get('tywaves'), native_debug_stage=True)
     work = WORK / stem
     shutil.rmtree(work, ignore_errors=True)
     (work / 'ours/dd').mkdir(parents=True)
@@ -155,9 +169,12 @@ def run(stem, tc, firtool, report):
     # ours: UHDI v2 -> HGLDD
     sh([firtool, '-g', f'--emit-uhdi={work}/ours/u.json', '-o', str(work / 'ours/v'), '--split-verilog', str(fir)])
     doc = json.loads((work / 'ours/u.json').read_text())
-    (work / 'ours/dd/ours.dd').write_text(json.dumps(backend('hgldd').convert(doc, None)))
+    for error in iter_errors(doc):
+        raise ValueError(f'UHDI schema at {error.json_path}: {error.message}')
+    from uhdi2.v2.to_hgldd import convert
+    (work / 'ours/dd/ours.dd').write_text(json.dumps(convert(doc, native_hierarchy=True)))
     # native: tywaves firtool, split so the .dd lands next to the .sv files
-    sh([str(tc.tywaves_firtool), '-g', '--emit-hgldd', '-o', str(work / 'native/v'),
+    sh([str(tc.tywaves_firtool), '-O=debug', '-g', '--emit-hgldd', '-o', str(work / 'native/v'),
         '--split-verilog', str(tfir)])
     for f in (work / 'native/v').glob('*.dd'):
         shutil.move(str(f), work / 'native/dd' / f.name)
@@ -171,94 +188,44 @@ def run(stem, tc, firtool, report):
     views = {}
     for s in ('ours', 'native'):
         vcd = simulate(svs[s], top, tb, work / s / 'sim')
-        views[s], err = typed_view(work / s / 'dd', vcd, top, work / s / 'typed')
-        views[s] = (views[s], leaf_view(work / s, vcd))
+        views[s], err = typed_view(work / s / 'dd', vcd, top, work / s / 'typed',
+                                   native=(s == 'native'))
         if err:
             report.append(f'  [{s}] tydump: {err[:300]}')
+    scopes = {}
+    for side in ('ours', 'native'):
+        rows = (work / side / 'typed.scopes.tsv').read_text().splitlines()
+        scopes[side] = dict(row.split('\t') for row in rows)
+    for path, expected in scopes['native'].items():
+        if scopes['ours'].get(path) != expected:
+            report.append(f'  DIFF {path}: scope type {scopes["ours"].get(path)!r} vs native {expected!r}')
     compare(stem, views, report)
 
 
-def leaf_view(sdir, vcd):
-    """var -> [(leaf, width, status, values)] where status is sig/const/
-    expr/missing/dup, as VcdRewriter would treat the leaf."""
-    decl, ids, ch = read_vcd(vcd)
-    where = {f'{sc}.{ref}': i for (sc, ref), i in zip(decl, ids)}
-    scopes = {sc for sc, _ in decl}
-    out = {}
-    for l in (sdir / 'typed.leaves.tsv').read_text().splitlines():
-        scope, path, w, trace = l.split('\t')
-        var = f'{scope}.{path.split(".")[0]}'
-        m = re.fullmatch(r'RefTraceName\("(.*)"\)', trace)
-        if m:
-            # An inline scope is not in the simulator's VCD: its signals
-            # live in the enclosing module, where tywaves looks them up.
-            home = scope
-            while home not in scopes and '.' in home:
-                home = home.rpartition('.')[0]
-            i = where.get(f'{home}.{m.group(1)}')
-            st, vals = ('sig', ch.get(i, [])) if i else ('missing', [])
-        elif trace.startswith('Constant'):
-            st, vals = 'const', [(0, trace)]
-        else:
-            st, vals = 'expr', []
-        out.setdefault(var, []).append([f'{scope}.{path}', w, st, vals, trace])
-    for leaves in out.values():
-        seen = set()
-        for lf in leaves:
-            if lf[2] == 'sig':
-                if lf[4] in seen:
-                    lf[2] = 'dup'
-                seen.add(lf[4])
-    return out
-
-
-def ok(leaves):
-    return all(l[2] in ('sig', 'const') for l in leaves)
-
-
 def compare(stem, views, report):
-    (o, lo), (n, ln) = views['ours'], views['native']
-    times = sorted({t for v in list(lo.values()) + list(ln.values()) for l in v for t, _ in l[3]})
-    stats = dict(same=0, ours_only_ok=0, native_only_ok=0, both_bad=0)
-    lines = []
-    for k in sorted(set(o) | set(n)):
-        if k not in o or k not in n:
-            side = 'NATIVE' if k in n else 'OURS'
-            v = (ln if k in n else lo)[k]
-            lines.append(f'  ONLY-{side:6} {k}  {(n if k in n else o)[k]["type"]}  shown={"yes" if ok(v) else "broken"}')
+    ours, native = views['ours'], views['native']
+    errors = []
+    matched = 0
+    for name, expected in sorted(native.items()):
+        actual = ours.get(name)
+        if actual is None:
+            errors.append(f'{name}: missing source variable')
             continue
-        a, b = lo[k], ln[k]
-        ga, gb = ok(a), ok(b)
-        notes = [f'{f}: ours={o[k][f]!r} native={n[k][f]!r}' for f in ('type', 'enum') if o[k][f] != n[k][f]]
-        if not ga or not gb:
-            bad = lambda ls: ','.join(f'{l[0].split(".", 2)[-1]}={l[2]}' for l in ls if l[2] not in ('sig', 'const'))
-            if ga:
-                stats['ours_only_ok'] += 1
-                lines.append(f'  NATIVE-BROKEN {k}: {bad(b)}')
-            elif gb:
-                stats['native_only_ok'] += 1
-                lines.append(f'  OURS-BROKEN   {k}: {bad(a)}')
-            else:
-                stats['both_bad'] += 1
-                lines.append(f'  BOTH-BROKEN   {k}: ours {bad(a)}; native {bad(b)}')
-            continue
-        diff = []
-        for la, lb in zip(a, b):
-            va, vb = at(la[3], times), at(lb[3], times)
-            if va != vb:
-                i = next(i for i, (x, y) in enumerate(zip(va, vb)) if x != y)
-                diff.append(f'{la[0].split(".", 2)[-1]}@t={times[i]} ours={va[i]}({la[4]}) native={vb[i]}({lb[4]})')
-        if len(a) != len(b):
-            diff.append(f'leaf count {len(a)} vs {len(b)}')
-        if diff:
-            lines.append(f'  VALUE-DIFF    {k}: ' + '; '.join(diff))
+        different = [f for f in ('type', 'params', 'kind', 'enum')
+                     if actual[f] != expected[f]]
+        for field in different:
+            errors.append(f'{name}.{field}: {actual[field]!r} vs native {expected[field]!r}')
+        times = sorted({t for item in (actual, expected) for t, _ in item['values']})
+        for time, left, right in zip(times, at(actual['values'], times), at(expected['values'], times)):
+            if left != right:
+                errors.append(f'{name}@{time}: {left} vs native {right}')
+                break
         else:
-            stats['same'] += 1
-            if notes:
-                lines.append(f'  same values   {k}  ' + ' | '.join(notes))
-    report.append(f'## {stem}: native {len(n)} vars, ours {len(o)}; ' +
-                  ', '.join(f'{k}={v}' for k, v in stats.items()))
-    report.extend(lines)
+            if not different:
+                matched += 1
+    report.append(f'## {stem}: {matched}/{len(native)} native variables match; '
+                  f'{len(ours.keys() - native.keys())} additional UHDI variables')
+    report.extend('  DIFF ' + message for message in errors)
 
 
 def main():
@@ -271,7 +238,7 @@ def main():
             run(stem, tc, firtool, report)
         except Exception as e:
             report.append(f'## {stem}: FAILED {str(e)[:800]}')
-        bad |= any(l.startswith(('  OURS-BROKEN', '  VALUE-DIFF', f'## {stem}: FAILED'))
+        bad |= any(l.startswith(('  DIFF', f'## {stem}: FAILED'))
                    for l in report)
         print('\n'.join(report)); report.clear()
     return 1 if bad else 0

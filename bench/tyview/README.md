@@ -1,80 +1,39 @@
-# tyview: what tywaves shows, ours vs native
+# Compare UHDI with native Tywaves
 
-An end-to-end check of the debug info on the path a user sees:
-Chisel → firtool → HGLDD → Verilator → tywaves-rs. For each fixture it
-builds two Verilogs from one `.scala` file and compares, per source
-variable, what tywaves shows over the same simulation.
+Run both Chisel toolchains on the same Scala source. The UHDI side compiles
+with debug intrinsics and projects the resulting JSON into Tywaves HGLDD.
+The native side elaborates with `new ChiselStage(withDebug = true)` and
+compiles with rameloni firtool 0.1.5 using `-O=debug -g --emit-hgldd`.
 
-```
-fixture.scala ─┬─ new Chisel ─ firtool -g --emit-uhdi ─ converter (hgldd) ─┐
-               │                                                           ├─ Verilator ─ tydump ─ compare
-               └─ rameloni Chisel ─ firtool-type-dbg-info --emit-hgldd ────┘
-```
-
-`tydump` builds the typed view with tywaves-rs, the library inside
-surfer-tywaves, and rewrites the VCD the same way the viewer does.
+Verilator runs the two netlists with the same inputs for 40 cycles. Each
+Tywaves reader rewrites its own simulation VCD. The runner compares scope
+paths and types, variable names, types, constructor parameters, field layout,
+enum tables and values at the union of timestamps. Missing native variables
+and mismatches fail the run. Extra UHDI variables are counted separately.
 
 ## Run
 
-```sh
-cargo build --release --manifest-path bench/tyview/tydump/Cargo.toml
-FIRTOOL=<circt with the Debug-op stack>/bin/firtool \
-  converter/.venv/bin/python bench/tyview/run.py            # all fixtures
-  converter/.venv/bin/python bench/tyview/run.py HierInline # one fixture
-```
-
-The exit code is 1 if any fixture fails to build or shows a
-`OURS-BROKEN` or `VALUE-DIFF` line. Work files go to
-`bench/.cache/tyview/<fixture>/{ours,native}`.
-
-## Toolchain
-
-| Piece | Where it comes from | Override |
-|---|---|---|
-| firtool (ours) | circt branch with the Debug-op stack | `TYVIEW_FIRTOOL`, else `FIRTOOL` (one is required) |
-| Chisel (ours) | `7.16.0+37-0422e52a-SNAPSHOT`, `publishLocal` of the chisel branch with the handle-tree intrinsics | `UHDI_BENCH_UHDI_CHISEL`, `UHDI_BENCH_UHDI_PLUGIN` |
-| firtool (native) | `firtool-type-dbg-info-0.1.5` from the rameloni/circt release `v0.1.5-tywaves-SNAPSHOT` | `TYWAVES_FIRTOOL` |
-| Chisel (native) | rameloni/chisel `v6.4.3-tywaves-SNAPSHOT`, `publishLocal` | `UHDI_BENCH_TYWAVES_CHISEL`, `UHDI_BENCH_TYWAVES_PLUGIN` |
-| tywaves-rs | rameloni/tywaves-rs main, pinned in `tydump/Cargo.toml` | `[patch]` in `.cargo/config.toml` |
-| Verilator | 5.020 was used; needs `--trace-underscore` | `PATH` |
-| tydump | `tydump/` | `TYDUMP` |
-
-The `ghcr.io/fkhaidari/uhdi-tools` image carries all of them, pinned in
-`tools/versions.env`, and sets the env vars above:
+Build the two readers from the checked-in lockfile. Run from the repository root.
 
 ```sh
-TAG=$(cat tools/docker/image-tag.txt)
-docker run --rm -v "$PWD":/work -w /work \
-    ghcr.io/fkhaidari/uhdi-tools:$TAG \
-    bash -c 'pip install --break-system-packages -e ./converter -e ./bench \
-             && python bench/tyview/run.py'
+cargo build --release --locked --manifest-path bench/tyview/tydump/Cargo.toml
+cargo build --release --locked --manifest-path bench/tyview/tydump/Cargo.toml \
+  --no-default-features --features native --target-dir bench/tyview/tydump/target/native
+FIRTOOL=/path/to/uhdi/firtool TYWAVES_FIRTOOL=/path/to/native/firtool \
+  python bench/tyview/run.py
 ```
 
-Both Chisel builds resolve from `~/.ivy2/local`. Behind a Maven mirror
-that does not carry them, set `COURSIER_MIRRORS=/dev/null`.
+Pass fixture names to select individual designs, for example `HierInline Fifo`.
+`TYDUMP` and `NATIVE_TYDUMP` override the binary paths. The bench needs
+Verilator, scala-cli, the converter's Python dependencies, and both Chisel
+artifacts and compiler plugins available to scala-cli. The UHDI pipeline uses
+Chisel commit `0422e52a` with Scala 2.13.18. The native pipeline uses Chisel
+`6.4.3-tywaves-SNAPSHOT` with Scala 2.13.14. Override artifact coordinates with
+`UHDI_BENCH_UHDI_CHISEL`, `UHDI_BENCH_UHDI_PLUGIN`, or the corresponding
+`UHDI_BENCH_TYWAVES_*` environment variables.
 
-## Reading the report
+The intermediate Verilog, HGLDD, simulations and typed waves are saved under
+`bench/.cache/tyview/<fixture>/{ours,native}`. Use a separate `TYVIEW_WORK`
+directory to retain a run.
 
-One header per fixture: `native N vars, ours M` and counts. Then one
-line per variable that is not a plain match:
-
-| Line | Meaning |
-|---|---|
-| (none) | both show the variable with the same values at every step |
-| `same values ... type: ours=... native=...` | values match, the type name differs |
-| `VALUE-DIFF` | both show it, values differ at the given time |
-| `OURS-BROKEN` | native shows it, ours has a leaf with no signal |
-| `NATIVE-BROKEN` | ours shows it, native does not |
-| `BOTH-BROKEN` | neither shows it |
-| `ONLY-NATIVE` / `ONLY-OURS` | the variable exists on one side only; `shown=` says whether its values resolve |
-
-`ONLY-*` lines do not fail the run. Read them: some are expected (native
-lists the ports of a memory's `_ext` module), some are gaps.
-
-Upstream tywaves-rs skips the variables of an inlined module on both
-sides: an HGLDD instance without a module name gives an empty scope. To
-see them, build `tydump` against a tywaves-rs with that fixed (via
-`[patch]`).
-
-The stimulus is fixed: inputs get hashed pseudo-random values for 40
-cycles, `reset` is high for the first two.
+The user-facing compile and view commands are in [typed-waves](../typed-waves/README.md).

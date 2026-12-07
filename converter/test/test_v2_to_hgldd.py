@@ -546,6 +546,12 @@ def test_instance_inside_inline_keeps_source_parent() -> None:
     assert w["hgl_loc"]["begin_line"] == 20
     assert "w" not in [p["var_name"] for p in h["port_vars"]]
 
+    native = _object(_convert_v2(_indexed(doc), native_hierarchy=True), "Top")
+    children = {child["name"]: child for child in native["children"]}
+    assert children["h"]["children"] == []
+    assert children["h_w"]["module_name"] == "Shared"
+    assert children["h_w"]["hgl_loc"]["begin_line"] == 20
+
 
 def test_struct_bound_to_one_signal_is_sliced() -> None:
     doc = _dedup_doc()

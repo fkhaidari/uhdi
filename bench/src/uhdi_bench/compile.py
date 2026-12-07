@@ -118,7 +118,8 @@ def _cache_key(scala: pathlib.Path, pipeline: Pipeline) -> str:
     return h.hexdigest()[:16]
 
 
-def compile_for(scala: pathlib.Path, pipeline: Pipeline) -> pathlib.Path:
+def compile_for(scala: pathlib.Path, pipeline: Pipeline, *,
+                native_debug_stage: bool = False) -> pathlib.Path:
     """Compile `scala` under `pipeline`, return path to cached .fir."""
     if not scala.is_file():
         raise FileNotFoundError(f"fixture not found: {scala}")
@@ -127,6 +128,10 @@ def compile_for(scala: pathlib.Path, pipeline: Pipeline) -> pathlib.Path:
         raise RuntimeError("scala-cli not on PATH; install from https://scala-cli.virtuslab.org/")
 
     digest = _cache_key(scala, pipeline)
+    if native_debug_stage:
+        if pipeline.name != "tywaves":
+            raise ValueError("the native debug stage requires the Tywaves Chisel fork")
+        digest += "-debug-stage"
     cached = _CACHE / f"{scala.stem}-{pipeline.name}-{digest}.fir"
     if cached.is_file():
         return cached
@@ -151,7 +156,26 @@ def compile_for(scala: pathlib.Path, pipeline: Pipeline) -> pathlib.Path:
         cmd += list(pipeline.fixture_flags)
 
     env = {**os.environ, **_bypass_coursier_mirror_env()}
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        if native_debug_stage:
+            # The companion emitCHIRRTL omits AddTywavesAnnotations.
+            driver = pathlib.Path(tmp) / "NativeTywaves.scala"
+            driver.write_text(f"""import chisel3.stage.ChiselGeneratorAnnotation
+import circt.stage.ChiselStage
+object NativeTywaves extends App {{
+  new ChiselStage(withDebug = true).execute(
+    Array("--target", "chirrtl", "--target-dir", args(0)),
+    Seq(ChiselGeneratorAnnotation(() => new {scala.stem})))
+}}
+""")
+            cmd.extend([str(driver), "--main-class", "NativeTywaves", "--", tmp])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+        if proc.returncode == 0 and native_debug_stage:
+            fir = (pathlib.Path(tmp) / f"{scala.stem}.fir").read_text()
+            if "TywavesAnnotation" not in fir:
+                raise CompileError(f"Native Tywaves emitted no type annotations for {scala.stem}")
+        else:
+            fir = proc.stdout
     if proc.returncode != 0:
         raise CompileError(
             f"scala-cli exit {proc.returncode} for {scala.name} under "
@@ -159,7 +183,6 @@ def compile_for(scala: pathlib.Path, pipeline: Pipeline) -> pathlib.Path:
             f"--- stdout ---\n{proc.stdout}\n"
             f"--- stderr ---\n{proc.stderr}"
         )
-    fir = proc.stdout
     if "FIRRTL" not in fir and "circuit " not in fir:
         raise CompileError(
             f"scala-cli succeeded but stdout doesn't look like FIRRTL "
